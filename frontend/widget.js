@@ -1,59 +1,171 @@
-const API_BASE = 'http://127.0.0.1:8000';
+// ========= CONFIG =========
+// Local testing -> backend on port 8000. Deployed -> same origin (Nginx proxies to the backend).
+// If your Nginx serves the API somewhere else, just hardcode the URL here.
+const IS_LOCAL = ['localhost', '127.0.0.1', ''].includes(location.hostname);
+const API_BASE = IS_LOCAL ? 'http://127.0.0.1:8000' : '';
+const TOTAL_MODELS = 3; // GPT-OSS, Qwen, Gemini
+
 let conversationHistory = [];
 let isProcessing = false;
-let isExpanded = false;
+let isFull = false;
 let isRecording = false;
 let mediaRecorder = null;
 let audioChunks = [];
-let uploadedImageBase64 = null;
+let uploadedImageDataUrl = null;
 let uploadedImageFile = null;
+let currentController = null;
+
+const widgetEl = document.getElementById('widget');
+const headerEl = document.getElementById('widgetHeader');
+const messagesEl = document.getElementById('messages');
+const WELCOME_HTML = messagesEl.innerHTML; // restored on "New chat"
+
+const isMobile = () => window.innerWidth <= 600;
+
+// Open links from answers in a new tab
+if (window.DOMPurify) {
+  DOMPurify.addHook('afterSanitizeAttributes', node => {
+    if (node.tagName === 'A') {
+      node.setAttribute('target', '_blank');
+      node.setAttribute('rel', 'noopener noreferrer');
+    }
+  });
+}
 
 // ========= OPEN / CLOSE =========
-function openChat() {
-  document.getElementById('mainPage').style.display = 'none';
+// mode: 'floating' (default) or 'full'
+function openChat(mode = 'floating') {
+  widgetEl.classList.add('open');
   document.getElementById('floatBtn').style.display = 'none';
-  document.getElementById('widget').style.display = 'flex';
+  setFull(mode === 'full');
   document.getElementById('queryInput').focus();
 }
 
 function closeChat() {
-  document.getElementById('widget').style.display = 'none';
-  document.getElementById('mainPage').style.display = 'flex';
+  widgetEl.classList.remove('open');
   document.getElementById('floatBtn').style.display = 'flex';
 }
 
-// ========= EXPAND / COLLAPSE =========
-function toggleExpand() {
-  isExpanded = !isExpanded;
-  const box = document.getElementById('widgetBox');
-  const icon = document.getElementById('expandIcon');
-  if (isExpanded) {
-    box.classList.add('expanded');
-    icon.innerHTML = '<path d="M8 3v3a2 2 0 01-2 2H3m18 0h-3a2 2 0 01-2-2V3m0 18v-3a2 2 0 012-2h3M3 16h3a2 2 0 012 2v3" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>';
-  } else {
-    box.classList.remove('expanded');
-    icon.innerHTML = '<path d="M8 3H5a2 2 0 00-2 2v3m18 0V5a2 2 0 00-2-2h-3m0 18h3a2 2 0 002-2v-3M3 16v3a2 2 0 002 2h3" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>';
-  }
+// ========= FLOATING POSITION + DRAGGING =========
+let dragging = false;
+let dragOffset = { x: 0, y: 0 };
+
+function clearInlinePosition() {
+  ['left', 'top', 'right', 'bottom'].forEach(p => (widgetEl.style[p] = ''));
+}
+
+function setPosition(left, top) {
+  const r = widgetEl.getBoundingClientRect();
+  left = Math.min(Math.max(0, left), Math.max(0, window.innerWidth - r.width));
+  top = Math.min(Math.max(0, top), Math.max(0, window.innerHeight - r.height));
+  widgetEl.style.left = left + 'px';
+  widgetEl.style.top = top + 'px';
+  widgetEl.style.right = 'auto';
+  widgetEl.style.bottom = 'auto';
+  return { left, top };
+}
+
+function placeWidget() {
+  if (isMobile() || isFull) { clearInlinePosition(); return; }
+  let saved = null;
+  try { saved = JSON.parse(sessionStorage.getItem('synthex_pos') || 'null'); } catch {}
+  const r = widgetEl.getBoundingClientRect();
+  const left = saved ? saved.left : window.innerWidth - r.width - 24;
+  const top = saved ? saved.top : window.innerHeight - r.height - 24;
+  setPosition(left, top);
+}
+
+headerEl.addEventListener('pointerdown', e => {
+  if (isFull || isMobile() || e.target.closest('.ctrl-btn')) return;
+  const r = widgetEl.getBoundingClientRect();
+  dragOffset = { x: e.clientX - r.left, y: e.clientY - r.top };
+  dragging = true;
+  widgetEl.classList.add('dragging');
+  headerEl.setPointerCapture(e.pointerId);
+});
+
+headerEl.addEventListener('pointermove', e => {
+  if (!dragging) return;
+  setPosition(e.clientX - dragOffset.x, e.clientY - dragOffset.y);
+});
+
+function endDrag() {
+  if (!dragging) return;
+  dragging = false;
+  widgetEl.classList.remove('dragging');
+  const r = widgetEl.getBoundingClientRect();
+  try { sessionStorage.setItem('synthex_pos', JSON.stringify({ left: r.left, top: r.top })); } catch {}
+}
+headerEl.addEventListener('pointerup', endDrag);
+headerEl.addEventListener('pointercancel', endDrag);
+
+window.addEventListener('resize', () => {
+  if (widgetEl.classList.contains('open')) placeWidget();
+});
+
+// ========= FULL PAGE TOGGLE =========
+const ICON_EXPAND = '<path d="M8 3H5a2 2 0 00-2 2v3m18 0V5a2 2 0 00-2-2h-3m0 18h3a2 2 0 002-2v-3M3 16v3a2 2 0 002 2h3" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>';
+const ICON_COLLAPSE = '<path d="M8 3v3a2 2 0 01-2 2H3m18 0h-3a2 2 0 01-2-2V3m0 18v-3a2 2 0 012-2h3M3 16h3a2 2 0 012 2v3" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>';
+
+function toggleFullPage() {
+  setFull(!isFull);
+}
+
+function setFull(full) {
+  isFull = full;
+  widgetEl.classList.toggle('full', isFull);
+  document.getElementById('expandIcon').innerHTML = isFull ? ICON_COLLAPSE : ICON_EXPAND;
+  document.getElementById('expandBtn').title = isFull ? 'Back to floating window' : 'Full page';
+  placeWidget();
+  scrollToBottom();
+}
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && isFull) toggleFullPage();
+});
+
+// ========= NEW CHAT / STOP =========
+function newChat() {
+  if (currentController) currentController.abort();
+  conversationHistory = [];
+  messagesEl.innerHTML = WELCOME_HTML;
+  hideSources();
+  resetChips();
+  removeImage();
+  document.getElementById('confidenceBadge').style.display = 'none';
+  document.getElementById('lastModelInfo').textContent = '';
+  showProcessing(false);
+  setBusy(false);
+  setStatus('All systems online');
+}
+
+function stopGenerating() {
+  if (currentController) currentController.abort();
+}
+
+function setBusy(busy) {
+  isProcessing = busy;
+  document.getElementById('sendBtn').style.display = busy ? 'none' : 'flex';
+  document.getElementById('stopBtn').style.display = busy ? 'flex' : 'none';
 }
 
 // ========= SEND QUERY =========
 async function sendQuery() {
   const input = document.getElementById('queryInput');
   const query = input.value.trim();
-  if (!query && !uploadedImageBase64) return;
+  if (!query && !uploadedImageDataUrl) return;
   if (isProcessing) return;
 
-  isProcessing = true;
+  setBusy(true);
   input.value = '';
   autoResize(input);
-  document.getElementById('sendBtn').disabled = true;
 
-  if (uploadedImageBase64 && uploadedImageFile) {
-    appendUserMessage(query || 'Extract text from this image', uploadedImageBase64);
+  if (uploadedImageDataUrl && uploadedImageFile) {
+    appendUserMessage(query || 'Extract text from this image', uploadedImageDataUrl);
     const ocrText = await doOCR();
     const finalQuery = ocrText ? `${query ? query + '\n\n' : ''}Image content: ${ocrText}` : query;
     removeImage();
-    await processQuery(finalQuery);
+    await processQuery(finalQuery || 'Describe this image');
   } else {
     appendUserMessage(query);
     await processQuery(query);
@@ -75,17 +187,27 @@ async function doOCR() {
 async function processQuery(query) {
   showProcessing(true);
   setStatus('Thinking...');
+  currentController = new AbortController();
+  const signal = currentController.signal;
 
-  await animateStep(1, 'Checking guardrails...');
-  await sleep(400);
-  await animateStep(2, 'Searching web...');
-  await sleep(500);
-  await animateStep(3, 'Consulting Groq · Gemini · Mistral...');
-  setChipActive(['chip-groq', 'chip-gemini', 'chip-mistral', 'chip-search']);
-
-  const typingId = showTyping();
+  let typingId = null;
+  let bubble = null;
+  let metaEl = null;
+  let msgDiv = null;
+  let fullText = '';
+  let metaData = null;
+  let modelAnswers = null;
 
   try {
+    await animateStep(1, 'Checking guardrails...');
+    await sleep(400);
+    await animateStep(2, 'Searching web...');
+    await sleep(500);
+    await animateStep(3, 'Consulting GPT-OSS · Qwen · Gemini...');
+    setChipActive(['chip-groq', 'chip-qwen', 'chip-gemini', 'chip-search']);
+
+    typingId = showTyping();
+
     const res = await fetch(`${API_BASE}/chat/stream`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -93,26 +215,26 @@ async function processQuery(query) {
         query,
         user_id: 'user_' + getSessionId(),
         history: conversationHistory
-      })
+      }),
+      signal
     });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
 
     await animateStep(4, 'Synthesizing answer...');
     removeTyping(typingId);
+    typingId = null;
     showProcessing(false);
 
-    // Streaming bubble banao
-    const msgDiv = document.createElement('div');
+    msgDiv = document.createElement('div');
     msgDiv.className = 'msg ai';
     msgDiv.innerHTML = `
       <div class="msg-role">SynthexAI</div>
-      <div class="msg-bubble" id="streaming-bubble"></div>
-      <div class="msg-meta" id="streaming-meta"></div>
+      <div class="msg-bubble md"></div>
+      <div class="msg-meta"></div>
     `;
-    document.getElementById('messages').appendChild(msgDiv);
-
-    const bubble = document.getElementById('streaming-bubble');
-    let fullText = '';
-    let metaData = null;
+    messagesEl.appendChild(msgDiv);
+    bubble = msgDiv.querySelector('.msg-bubble');
+    metaEl = msgDiv.querySelector('.msg-meta');
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -124,70 +246,133 @@ async function processQuery(query) {
 
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
-
-      // Last incomplete line buffer mein rakho
-      buffer = lines.pop();
+      buffer = lines.pop(); // keep the incomplete last line
 
       for (const line of lines) {
         if (!line.startsWith('data: ')) continue;
         const jsonStr = line.slice(6).trim();
         if (!jsonStr) continue;
 
-        try {
-          const data = JSON.parse(jsonStr);
+        let data;
+        try { data = JSON.parse(jsonStr); } catch { continue; }
 
-          if (data.type === 'meta') {
-            metaData = data;
-            updateChips(data.models_used, data.models_skipped);
-            showConfidence(data.models_used);
-            if (data.sources && data.sources.length > 0) {
-              showSources(data.sources);
-            } else {
-              hideSources();
-            }
-            updateFooter(data.models_used, data.models_skipped);
+        if (data.type === 'meta') {
+          metaData = data;
+          modelAnswers = data.model_answers || null; // optional, see backend note
+          updateChips(data.models_used, data.models_skipped);
+          showConfidence(data.models_used);
+          if (data.sources && data.sources.length > 0) showSources(data.sources);
+          else hideSources();
+          updateFooter(data.models_used, data.models_skipped);
 
-          } else if (data.type === 'token') {
-            fullText += data.text;
-            bubble.innerHTML = formatAnswer(fullText);
-            scrollToBottom();
+        } else if (data.type === 'token') {
+          fullText += data.text;
+          renderInto(bubble, fullText);
+          scrollToBottom();
 
-          } else if (data.type === 'done') {
-            conversationHistory.push({ role: 'user', content: query });
-            conversationHistory.push({ role: 'assistant', content: fullText });
-
-            const meta = document.getElementById('streaming-meta');
-            if (metaData && meta) {
-              const tags = (metaData.models_used || []).map(m =>
-                `<span class="model-tag">${m}</span>`
-              ).join('');
-              const skippedText = metaData.models_skipped && metaData.models_skipped.length > 0
-                ? ` · skipped: ${metaData.models_skipped.join(', ')}`
-                : '';
-              meta.innerHTML = `<div class="msg-model-tag">${tags}</div><span>${skippedText}</span>`;
-            }
-
-            bubble.removeAttribute('id');
-            document.getElementById('streaming-meta')?.removeAttribute('id');
-            setStatus('All systems online');
-          }
-        } catch (e) {
-          // Invalid JSON — skip
+        } else if (data.type === 'done') {
+          finishAnswer(query, fullText, msgDiv, metaEl, metaData, modelAnswers, false);
+          setStatus('All systems online');
         }
       }
     }
 
   } catch (err) {
-    removeTyping(typingId);
+    if (typingId) removeTyping(typingId);
     showProcessing(false);
-    appendAIMessage('⚠️ Could not connect to SynthexAI backend. Make sure the server is running on port 8000.', [], []);
-    setStatus('Connection error');
-    resetChips();
+
+    if (err.name === 'AbortError') {
+      // User pressed Stop (or started a new chat)
+      if (bubble && fullText) {
+        finishAnswer(query, fullText, msgDiv, metaEl, metaData, modelAnswers, true);
+      }
+      setStatus('Stopped');
+      resetChips();
+    } else {
+      appendAIMessage('⚠️ Could not connect to the SynthexAI backend. Make sure the server is running.', [], []);
+      setStatus('Connection error');
+      resetChips();
+    }
+  } finally {
+    currentController = null;
+    setBusy(false);
+    document.getElementById('queryInput').focus();
+  }
+}
+
+// Saves history, fills the meta row (model tags, copy button) and the per-model panel
+function finishAnswer(query, fullText, msgDiv, metaEl, metaData, modelAnswers, stopped) {
+  if (!fullText) return;
+  conversationHistory.push({ role: 'user', content: query });
+  conversationHistory.push({ role: 'assistant', content: fullText });
+
+  metaEl.innerHTML = '';
+
+  const tags = document.createElement('div');
+  tags.className = 'msg-model-tag';
+  ((metaData && metaData.models_used) || []).forEach(m => {
+    const t = document.createElement('span');
+    t.className = 'model-tag';
+    t.textContent = m;
+    tags.appendChild(t);
+  });
+  metaEl.appendChild(tags);
+
+  if (metaData && metaData.models_skipped && metaData.models_skipped.length > 0) {
+    const s = document.createElement('span');
+    s.textContent = ` · skipped: ${metaData.models_skipped.join(', ')}`;
+    metaEl.appendChild(s);
+  }
+  if (stopped) {
+    const s = document.createElement('span');
+    s.textContent = ' · stopped';
+    metaEl.appendChild(s);
   }
 
-  isProcessing = false;
-  document.getElementById('sendBtn').disabled = false;
-  document.getElementById('queryInput').focus();
+  const copy = document.createElement('button');
+  copy.className = 'meta-btn';
+  copy.type = 'button';
+  copy.textContent = 'Copy answer';
+  copy.onclick = async () => {
+    await copyText(fullText);
+    copy.textContent = 'Copied';
+    setTimeout(() => (copy.textContent = 'Copy answer'), 1500);
+  };
+  metaEl.appendChild(copy);
+
+  const details = buildModelDetails(modelAnswers);
+  if (details) msgDiv.appendChild(details);
+  scrollToBottom();
+}
+
+// "What each model said" panel (shows only if the backend sends model_answers)
+function buildModelDetails(answers) {
+  if (!Array.isArray(answers) || answers.length === 0) return null;
+  const d = document.createElement('details');
+  d.className = 'model-details';
+
+  const s = document.createElement('summary');
+  s.textContent = `See what each model said (${answers.length})`;
+  d.appendChild(s);
+
+  answers.forEach(a => {
+    const item = document.createElement('div');
+    item.className = 'model-answer';
+
+    const head = document.createElement('div');
+    head.className = 'model-answer-head';
+    head.textContent = (a.model || 'Model') + (a.success === false ? ' — failed' : '');
+
+    const body = document.createElement('div');
+    body.className = 'model-answer-body md';
+    if (a.success === false) body.textContent = String(a.reason || 'No answer').slice(0, 140);
+    else renderInto(body, a.answer || '');
+
+    item.appendChild(head);
+    item.appendChild(body);
+    d.appendChild(item);
+  });
+  return d;
 }
 
 function sendSuggestion(text) {
@@ -195,53 +380,101 @@ function sendSuggestion(text) {
   sendQuery();
 }
 
+// ========= MARKDOWN =========
+function renderMarkdown(text) {
+  if (window.marked && window.DOMPurify) {
+    try {
+      return DOMPurify.sanitize(marked.parse(text, { gfm: true, breaks: true }));
+    } catch (e) { /* fall through to the simple formatter */ }
+  }
+  return formatAnswer(text);
+}
+
+function renderInto(el, text) {
+  el.innerHTML = renderMarkdown(text);
+  enhanceCode(el);
+}
+
+function enhanceCode(container) {
+  container.querySelectorAll('pre').forEach(pre => {
+    if (pre.parentElement.classList.contains('code-wrap')) return;
+    const wrap = document.createElement('div');
+    wrap.className = 'code-wrap';
+    pre.parentNode.insertBefore(wrap, pre);
+    wrap.appendChild(pre);
+
+    const btn = document.createElement('button');
+    btn.className = 'copy-btn';
+    btn.type = 'button';
+    btn.textContent = 'Copy';
+    btn.onclick = async () => {
+      await copyText(pre.innerText);
+      btn.textContent = 'Copied';
+      setTimeout(() => (btn.textContent = 'Copy'), 1500);
+    };
+    wrap.appendChild(btn);
+  });
+}
+
+// Works on plain http (EC2 IP) too, where navigator.clipboard is unavailable
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+  } catch {}
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy'); } catch {}
+  ta.remove();
+}
+
 // ========= MESSAGES =========
-function appendUserMessage(text, imageBase64 = null) {
-  const messages = document.getElementById('messages');
+function appendUserMessage(text, imageDataUrl = null) {
   const div = document.createElement('div');
   div.className = 'msg user';
 
-  let imgHtml = '';
-  if (imageBase64) {
-    imgHtml = `<img class="msg-image" src="data:image/jpeg;base64,${imageBase64}" alt="uploaded"/>`;
-  }
+  const imgHtml = imageDataUrl
+    ? `<img class="msg-image" src="${imageDataUrl}" alt="uploaded"/>`
+    : '';
 
   div.innerHTML = `
     <div class="msg-role">You</div>
     ${imgHtml}
     <div class="msg-bubble">${escapeHtml(text)}</div>
   `;
-  messages.appendChild(div);
+  messagesEl.appendChild(div);
   scrollToBottom();
 }
 
 function appendAIMessage(text, modelsUsed = [], modelsSkipped = []) {
-  const messages = document.getElementById('messages');
   const div = document.createElement('div');
   div.className = 'msg ai';
 
-  const modelTags = (modelsUsed || []).map(m =>
-    `<span class="model-tag">${m}</span>`
-  ).join('');
-
+  const modelTags = (modelsUsed || []).map(m => `<span class="model-tag">${escapeHtml(m)}</span>`).join('');
   const skippedText = modelsSkipped && modelsSkipped.length > 0
-    ? ` · skipped: ${modelsSkipped.join(', ')}`
+    ? ` · skipped: ${escapeHtml(modelsSkipped.join(', '))}`
     : '';
 
   div.innerHTML = `
     <div class="msg-role">SynthexAI</div>
-    <div class="msg-bubble">${formatAnswer(text)}</div>
+    <div class="msg-bubble md"></div>
     <div class="msg-meta">
       <div class="msg-model-tag">${modelTags}</div>
       <span>${skippedText}</span>
     </div>
   `;
-  messages.appendChild(div);
+  renderInto(div.querySelector('.msg-bubble'), text);
+  messagesEl.appendChild(div);
   scrollToBottom();
 }
 
 function showTyping() {
-  const messages = document.getElementById('messages');
   const div = document.createElement('div');
   div.className = 'msg ai';
   const id = 'typing_' + Date.now();
@@ -249,12 +482,10 @@ function showTyping() {
   div.innerHTML = `
     <div class="msg-role">SynthexAI</div>
     <div class="typing-indicator">
-      <div class="typing-dot"></div>
-      <div class="typing-dot"></div>
-      <div class="typing-dot"></div>
+      <div class="typing-dot"></div><div class="typing-dot"></div><div class="typing-dot"></div>
     </div>
   `;
-  messages.appendChild(div);
+  messagesEl.appendChild(div);
   scrollToBottom();
   return id;
 }
@@ -291,53 +522,37 @@ async function animateStep(stepNum, text) {
 }
 
 // ========= MODEL CHIPS =========
+const ALL_CHIPS = ['chip-groq', 'chip-qwen', 'chip-gemini', 'chip-search'];
+
+// Matches whatever name the backend sends, e.g. "Groq (GPT-OSS 120B)", "Groq (Qwen 27B)", "Gemini"
+function chipFor(name) {
+  const n = String(name).toLowerCase();
+  if (n.includes('qwen')) return 'chip-qwen';
+  if (n.includes('gemini')) return 'chip-gemini';
+  if (n.includes('gpt-oss') || n.includes('groq')) return 'chip-groq';
+  return null;
+}
+
 function setChipActive(ids) {
-  ['chip-groq', 'chip-gemini', 'chip-mistral', 'chip-search'].forEach(id => {
-    document.getElementById(id).className = 'model-chip';
-  });
-  ids.forEach(id => {
-    const el = document.getElementById(id);
-    if (el) el.classList.add('active');
-  });
+  ALL_CHIPS.forEach(id => (document.getElementById(id).className = 'model-chip'));
+  ids.forEach(id => document.getElementById(id)?.classList.add('active'));
 }
 
 function updateChips(used, skipped) {
-  const chipMap = {
-    'Groq (Llama 3)': 'chip-groq',
-    'Gemini 1.5 Flash': 'chip-gemini',
-    'Mistral': 'chip-mistral'
-  };
-
-  Object.values(chipMap).forEach(id => {
-    document.getElementById(id).className = 'model-chip';
-  });
-
-  (used || []).forEach(model => {
-    const id = chipMap[model];
-    if (id) document.getElementById(id).classList.add('used');
-  });
-
-  (skipped || []).forEach(model => {
-    const id = chipMap[model];
-    if (id) document.getElementById(id).classList.add('skipped');
-  });
+  ALL_CHIPS.forEach(id => (document.getElementById(id).className = 'model-chip'));
+  (used || []).forEach(m => { const id = chipFor(m); if (id) document.getElementById(id).classList.add('used'); });
+  (skipped || []).forEach(m => { const id = chipFor(m); if (id) document.getElementById(id).classList.add('skipped'); });
+  document.getElementById('chip-search').classList.add('used');
 }
 
 function resetChips() {
-  ['chip-groq', 'chip-gemini', 'chip-mistral', 'chip-search'].forEach(id => {
-    document.getElementById(id).className = 'model-chip';
-  });
+  ALL_CHIPS.forEach(id => (document.getElementById(id).className = 'model-chip'));
 }
 
 function showConfidence(modelsUsed) {
   const badge = document.getElementById('confidenceBadge');
-  const val = document.getElementById('confidenceVal');
-  if (!modelsUsed || modelsUsed.length === 0) {
-    badge.style.display = 'none';
-    return;
-  }
-  const confidence = Math.round(60 + (modelsUsed.length * 13));
-  val.textContent = confidence + '%';
+  if (!modelsUsed || modelsUsed.length === 0) { badge.style.display = 'none'; return; }
+  document.getElementById('confidenceVal').textContent = `${modelsUsed.length}/${TOTAL_MODELS}`;
   badge.style.display = 'flex';
 }
 
@@ -347,14 +562,16 @@ function showSources(sources) {
   const list = document.getElementById('sourcesList');
   list.innerHTML = '';
   sources.slice(0, 4).forEach(s => {
+    if (!/^https?:\/\//i.test(s.url || '')) return; // only allow http(s) links
     const a = document.createElement('a');
     a.className = 'source-link';
     a.href = s.url;
     a.target = '_blank';
-    a.textContent = s.title;
+    a.rel = 'noopener noreferrer';
+    a.textContent = s.title || s.url;
     list.appendChild(a);
   });
-  panel.style.display = 'block';
+  panel.style.display = list.children.length ? 'block' : 'none';
 }
 
 function hideSources() {
@@ -363,11 +580,8 @@ function hideSources() {
 
 // ========= VOICE INPUT =========
 async function toggleVoice() {
-  if (isRecording) {
-    stopRecording();
-  } else {
-    startRecording();
-  }
+  if (isRecording) stopRecording();
+  else startRecording();
 }
 
 async function startRecording() {
@@ -378,8 +592,9 @@ async function startRecording() {
 
     mediaRecorder.ondataavailable = e => audioChunks.push(e.data);
     mediaRecorder.onstop = async () => {
-      const blob = new Blob(audioChunks, { type: 'audio/wav' });
-      await transcribeAudio(blob);
+      const type = mediaRecorder.mimeType || 'audio/webm';
+      const blob = new Blob(audioChunks, { type });
+      await transcribeAudio(blob, type);
       stream.getTracks().forEach(t => t.stop());
     };
 
@@ -401,15 +616,18 @@ function stopRecording() {
   }
 }
 
-async function transcribeAudio(blob) {
+async function transcribeAudio(blob, type) {
   try {
+    // Browsers record webm/ogg/mp4, not wav — send the real extension so Whisper reads it correctly
+    const ext = type.includes('mp4') ? 'm4a' : type.includes('ogg') ? 'ogg' : 'webm';
     const formData = new FormData();
-    formData.append('audio', blob, 'recording.wav');
+    formData.append('audio', blob, `recording.${ext}`);
     const res = await fetch(`${API_BASE}/voice-input`, { method: 'POST', body: formData });
     const data = await res.json();
     if (data.success && data.text) {
-      document.getElementById('queryInput').value = data.text;
-      autoResize(document.getElementById('queryInput'));
+      const input = document.getElementById('queryInput');
+      input.value = data.text;
+      autoResize(input);
       setStatus('Voice transcribed');
     } else {
       setStatus('Could not transcribe — try again');
@@ -431,17 +649,15 @@ function handleImageUpload(event) {
 
   const reader = new FileReader();
   reader.onload = e => {
-    const base64 = e.target.result.split(',')[1];
-    uploadedImageBase64 = base64;
-    const preview = document.getElementById('imagePreview');
-    document.getElementById('previewImg').src = e.target.result;
-    preview.style.display = 'flex';
+    uploadedImageDataUrl = e.target.result; // full data URL, correct mime type included
+    document.getElementById('previewImg').src = uploadedImageDataUrl;
+    document.getElementById('imagePreview').style.display = 'flex';
   };
   reader.readAsDataURL(file);
 }
 
 function removeImage() {
-  uploadedImageBase64 = null;
+  uploadedImageDataUrl = null;
   uploadedImageFile = null;
   document.getElementById('imagePreview').style.display = 'none';
   document.getElementById('imageInput').value = '';
@@ -449,7 +665,7 @@ function removeImage() {
 
 // ========= UI HELPERS =========
 function setStatus(text) {
-  document.getElementById('statusText').innerHTML = `<span class="status-dot"></span>${text}`;
+  document.getElementById('statusText').innerHTML = `<span class="status-dot"></span>${escapeHtml(text)}`;
 }
 
 function updateFooter(used, skipped) {
@@ -459,8 +675,7 @@ function updateFooter(used, skipped) {
 }
 
 function scrollToBottom() {
-  const messages = document.getElementById('messages');
-  messages.scrollTop = messages.scrollHeight;
+  messagesEl.scrollTop = messagesEl.scrollHeight;
 }
 
 function handleKey(event) {
@@ -475,33 +690,17 @@ function autoResize(el) {
   el.style.height = Math.min(el.scrollHeight, 120) + 'px';
 }
 
+// Simple fallback formatter (used only if marked/DOMPurify failed to load)
 function formatAnswer(text) {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/### (.*?)(\n|$)/g, '<h4 style="font-family:Times New Roman,serif;font-size:1rem;font-weight:700;margin:14px 0 4px;color:#F0F0F8;">$1</h4>')
-    .replace(/## (.*?)(\n|$)/g, '<h3 style="font-family:Times New Roman,serif;font-size:1.1rem;font-weight:700;margin:16px 0 4px;color:#F0F0F8;">$1</h3>')
+  return escapeHtml(text)
     .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
     .replace(/\*(.*?)\*/g, '<em>$1</em>')
-    .replace(/`(.*?)`/g, '<code style="background:rgba(255,255,255,0.08);padding:1px 5px;border-radius:4px;font-family:monospace;font-size:0.82em">$1</code>')
-    .replace(/^---$/gm, '<hr style="border:none;border-top:1px solid rgba(255,255,255,0.08);margin:8px 0;">')
-    .replace(/^\d+\. (.*)/gm, '<div style="margin:1px 0;padding-left:16px;font-family:Times New Roman,serif;font-size:0.95rem;">$1</div>')
-    .replace(/^- (.*)/gm, '<div style="margin:1px 0;padding-left:16px;font-family:Times New Roman,serif;font-size:0.95rem;">• $1</div>')
-    .replace(/^\|(.+)\|$/gm, (match) => {
-      const cells = match.split('|').filter(c => c.trim());
-      if (cells.every(c => c.trim().match(/^[-:\s]+$/))) return '';
-      return '<div style="display:flex;gap:8px;padding:3px 0;border-bottom:1px solid rgba(255,255,255,0.06);">' +
-        cells.map(c => `<span style="flex:1;font-family:Times New Roman,serif;font-size:0.88rem;color:#F0F0F8;">${c.trim()}</span>`).join('') +
-        '</div>';
-    })
-    .replace(/\n{2,}/g, '<br>')
+    .replace(/`(.*?)`/g, '<code>$1</code>')
     .replace(/\n/g, '<br>');
 }
 
 function escapeHtml(text) {
-  return text
+  return String(text)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -509,10 +708,11 @@ function escapeHtml(text) {
 }
 
 function getSessionId() {
-  let id = sessionStorage.getItem('synthex_session');
+  let id = null;
+  try { id = sessionStorage.getItem('synthex_session'); } catch {}
   if (!id) {
     id = Math.random().toString(36).slice(2);
-    sessionStorage.setItem('synthex_session', id);
+    try { sessionStorage.setItem('synthex_session', id); } catch {}
   }
   return id;
 }

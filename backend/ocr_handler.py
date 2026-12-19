@@ -1,61 +1,60 @@
 import os
-import base64
-from groq import Groq
+import logging
 from dotenv import load_dotenv
+from google import genai
+from google.genai import types
 
 load_dotenv()
+logger = logging.getLogger(__name__)
 
-# Groq client banao
-client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+# Same Gemini key + model as llm_handler.py (change GEMINI_MODEL in .env if it gets retired)
+client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+MODEL = os.getenv("GEMINI_MODEL", "gemini-3-flash-preview")
+
+ALLOWED_MIME = {"image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"}
+
+PROMPT = """Analyze this image and reply in exactly this format:
+
+DESCRIPTION:
+A clear 2-4 sentence description of what the image shows (type of image: document,
+screenshot, photo, diagram, chart etc., the main subject, and any important details).
+
+EXTRACTED TEXT:
+ALL text visible in the image, copied exactly as written, keeping the original order and
+line breaks. If the image contains no text, write: No text found.
+
+Do not add anything else."""
+
 
 def extract_text_from_image(image_bytes: bytes, mime_type: str = "image/jpeg") -> dict:
     """
-    Image se text extract karta hai
-    image_bytes — image ka raw data
-    mime_type — image/jpeg ya image/png
+    Image se text extract karta hai AND image ke baare mein batata hai.
+
+    Returns:
+        {"success": True, "text": "<description + extracted text>"}
+        {"success": False, "text": "", "error": "..."}
+
+    `text` mein dono cheezein hoti hain (description + extracted text), taaki
+    main.py / frontend mein koi change na karna pade aur LLMs ko pura image context mile.
     """
-    
     try:
-        # Image ko base64 mein convert karo
-        # Kyunki API ko base64 chahiye
-        image_base64 = base64.b64encode(image_bytes).decode("utf-8")
-        
-        # Groq Vision ko call karo
-        response = client.chat.completions.create(
-            model="meta-llama/llama-4-scout-17b-16e-instruct",
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image_url",
-                            "image_url": {
-                                "url": f"data:{mime_type};base64,{image_base64}"
-                            }
-                        },
-                        {
-                            "type": "text",
-                            "text": """Please extract and return ALL text from this image.
-                            If it's a document — return full text.
-                            If it's a diagram — describe it and extract any text.
-                            If it's a screenshot — return all visible text.
-                            Return only the extracted content, nothing else."""
-                        }
-                    ]
-                }
-            ]
+        if mime_type not in ALLOWED_MIME:
+            mime_type = "image/jpeg"
+
+        response = client.models.generate_content(
+            model=MODEL,
+            contents=[
+                types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
+                PROMPT,
+            ],
         )
-        
-        extracted_text = response.choices[0].message.content
-        
-        return {
-            "success": True,
-            "text": extracted_text
-        }
-        
+
+        result = (response.text or "").strip()
+        if not result:
+            return {"success": False, "text": "", "error": "Model returned an empty response"}
+
+        return {"success": True, "text": result}
+
     except Exception as e:
-        return {
-            "success": False,
-            "text": "",
-            "error": str(e)
-        }
+        logger.error(f"OCR error: {e}")
+        return {"success": False, "text": "", "error": str(e)}
